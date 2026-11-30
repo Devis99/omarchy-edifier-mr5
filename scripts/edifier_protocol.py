@@ -54,6 +54,20 @@ LOW_CUTOFF_FREQ_MIN = 20
 LOW_CUTOFF_FREQ_MAX = 100
 LOW_CUTOFF_FREQ_STEP = 5
 
+CUSTOM_EQ_GAIN_MIN = 0
+CUSTOM_EQ_GAIN_MAX = 20
+CUSTOM_EQ_NAME_MAX_BYTES = 20
+
+
+def sanitize_eq_name(name: str, max_bytes: int = CUSTOM_EQ_NAME_MAX_BYTES) -> str:
+    """Strip control characters and truncate to at most max_bytes UTF-8 bytes
+    without splitting a multi-byte character."""
+    cleaned = "".join(ch for ch in str(name or "") if ch >= " " and ch != "\x7f").strip()
+    raw = cleaned.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return cleaned
+    return raw[:max_bytes].decode("utf-8", errors="ignore").strip()
+
 
 def parse_acoustic_tuning(payload: bytes):
     """Decode an eq_query (213) response's EqCalibrationBean tail (bytes 1-6):
@@ -125,7 +139,7 @@ def build_custom_eq_name_set(date_bytes: bytes, name: str) -> bytes:
 
 
 def parse_response(data: bytes):
-    if len(data) < 6:
+    if len(data) < 6 or data[0] != HEADER_BOX:
         return None
     command_index = data[2]
     payload = data[5:-1]

@@ -14,9 +14,11 @@ import base64
 import fcntl
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,7 +27,11 @@ from bleak import BleakClient, BleakScanner
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from edifier_protocol import (
     CMD,
+    CUSTOM_EQ_GAIN_MAX,
+    CUSTOM_EQ_GAIN_MIN,
     EDIFIER_MANUFACTURER_ID,
+    LOW_CUTOFF_FREQ_MAX,
+    LOW_CUTOFF_FREQ_MIN,
     READ_UUID,
     WRITE_UUID,
     build_command,
@@ -35,6 +41,7 @@ from edifier_protocol import (
     parse_acoustic_tuning,
     parse_custom_eq,
     parse_response,
+    sanitize_eq_name,
 )
 
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "edifier-mr5"
@@ -42,69 +49,103 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 CONFIG_FILE = CONFIG_DIR / "config.json"
 EQ_PROFILES_FILE = CONFIG_DIR / "eq_profiles.json"
 LOG_FILE = CACHE_DIR / "daemon.log"
+LOCK_FILE = CACHE_DIR / "daemon.lock"
 SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "edifier-mr5.sock"
 
 RECONNECT_DELAYS = [2, 4, 8, 15, 30]
+MAX_SHARE_CODE_LEN = 512
+NOTIFY_WAIT_TIMEOUT = 0.45
 
 os.umask(0o077)  # config/cache/socket contain only a BLE MAC + EQ names, but keep them owner-only
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.chmod(0o700)
 CONFIG_DIR.chmod(0o700)
-for _f in (CONFIG_FILE, EQ_PROFILES_FILE, LOG_FILE, CACHE_DIR / "daemon.lock"):
+for _f in (CONFIG_FILE, EQ_PROFILES_FILE, LOG_FILE, LOCK_FILE):
     if _f.exists():
         _f.chmod(0o600)  # repair perms on files left world-readable by older plugin versions
 
-logging.basicConfig(
-    filename=LOG_FILE,
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
+_log_handler = RotatingFileHandler(LOG_FILE, maxBytes=512 * 1024, backupCount=2)
+_log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
 log = logging.getLogger("edifier-daemon")
+log.setLevel(logging.INFO)
+log.addHandler(_log_handler)
 
 
-def load_config():
+def _atomic_write_json(path: Path, data) -> None:
+    """Write JSON atomically via a sibling temp file + os.replace so a crash
+    mid-write never leaves a truncated config or presets file behind."""
+    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
-            return json.loads(CONFIG_FILE.read_text())
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except Exception:
             return {}
     return {}
 
 
-def save_config(cfg):
-    CONFIG_FILE.write_text(json.dumps(cfg))
+def save_config(cfg: dict) -> None:
+    _atomic_write_json(CONFIG_FILE, cfg)
 
 
-def load_eq_profiles():
+def load_eq_profiles() -> dict:
     if EQ_PROFILES_FILE.exists():
         try:
-            return json.loads(EQ_PROFILES_FILE.read_text())
+            data = json.loads(EQ_PROFILES_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except Exception:
             return {}
     return {}
 
 
-def save_eq_profiles(profiles):
-    log.info("save_eq_profiles: writing %s", profiles)
-    EQ_PROFILES_FILE.write_text(json.dumps(profiles))
+def save_eq_profiles(profiles: dict) -> None:
+    log.info("save_eq_profiles: %d presets", len(profiles))
+    _atomic_write_json(EQ_PROFILES_FILE, profiles)
+
+
+async def _run_bluetoothctl(*args: str, timeout: float = 5.0) -> tuple[bool, str]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bluetoothctl", *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return proc.returncode == 0, out.decode(errors="ignore")
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False, ""
+    except Exception:
+        return False, ""
 
 
 async def bluetooth_powered() -> bool:
     """Best-effort check of the adapter's power state via bluetoothctl, so a
     powered-off adapter can be reported as a plain "Bluetooth is off" instead
-    of the raw BlueZ/D-Bus exception text (e.g. "org.bluez.Error.NotReady:
-    No such object", or a NoneType/DBus error with no useful detail) that
-    bubbles up from a failed scan/connect attempt in that state."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "bluetoothctl", "show",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        return "Powered: no" not in out.decode(errors="ignore")
-    except Exception:
+    of raw BlueZ/D-Bus exception text."""
+    ok, out = await _run_bluetoothctl("show", timeout=5.0)
+    if not ok and not out:
         return True  # can't tell either way, don't block a real attempt on it
+    return "Powered: no" not in out
 
 
 def friendly_connect_error(e: Exception) -> str:
@@ -114,12 +155,41 @@ def friendly_connect_error(e: Exception) -> str:
     return str(e)
 
 
-def _clamp(value, low, high, fallback):
+def _clamp(value, low: int, high: int, fallback: int) -> int:
     try:
         n = int(value)
     except (TypeError, ValueError):
         return fallback
     return max(low, min(high, n))
+
+
+def encode_eq_share_code(name: str, gains: list[int]) -> str:
+    clean_name = sanitize_eq_name(name)
+    if not clean_name or len(gains) != 9:
+        return ""
+    clamped = [_clamp(g, CUSTOM_EQ_GAIN_MIN, CUSTOM_EQ_GAIN_MAX, 10) for g in gains]
+    payload = json.dumps({"n": clean_name, "g": clamped}, separators=(",", ":")).encode("utf-8")
+    return "MR5EQ1:" + base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def decode_eq_share_code(code: str) -> tuple[str | None, list[int] | None, str]:
+    text = str(code or "").strip()
+    if not text.startswith("MR5EQ1:"):
+        return None, None, "Not a recognized EQ share code"
+    if len(text) > MAX_SHARE_CODE_LEN:
+        return None, None, "EQ share code is too long"
+    try:
+        raw = base64.urlsafe_b64decode(text[len("MR5EQ1:"):])
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("g"), list):
+            return None, None, "Invalid EQ share code"
+        name = sanitize_eq_name(payload.get("n", ""))
+        gains = [_clamp(g, CUSTOM_EQ_GAIN_MIN, CUSTOM_EQ_GAIN_MAX, 10) for g in payload["g"]][:9]
+    except Exception as e:
+        return None, None, f"Invalid EQ share code: {e}"
+    if not name or len(gains) != 9:
+        return None, None, "Invalid EQ share code"
+    return name, gains, ""
 
 
 class EdifierDaemon:
@@ -149,13 +219,17 @@ class EdifierDaemon:
         self._custom_eq_date_bytes = b"\x00\x00\x00\x00"
         self._eq_index = 2
         self._eq_byte0 = 0
-        self._connect_task = None
         self._stop = asyncio.Event()
         self._write_lock = asyncio.Lock()
+        # Serializes all connect/disconnect/scan/hard-reconnect work so the
+        # background connection_loop can never race with a user-triggered action.
+        self._conn_lock = asyncio.Lock()
+        self._notify_events: dict[int, asyncio.Event] = {}
+        self._clients: set[asyncio.StreamWriter] = set()
 
     # ---------- discovery ----------
 
-    async def discover(self):
+    async def discover(self) -> bool:
         log.info("scanning for Edifier BLE device...")
         devices = await BleakScanner.discover(timeout=10.0, return_adv=True)
         for device, adv in devices.values():
@@ -202,6 +276,9 @@ class EdifierDaemon:
                 self._custom_eq_byte0 = parsed_eq["byte0"]
                 self._custom_eq_date_bytes = parsed_eq["date_bytes"]
         self.state["last_update_ts"] = now
+        ev = self._notify_events.get(idx)
+        if ev is not None:
+            ev.set()
 
     # ---------- connection lifecycle ----------
 
@@ -210,16 +287,19 @@ class EdifierDaemon:
         self.state["connected"] = False
         self.state["last_update_ts"] = time.time()
 
-    async def connect_once(self) -> bool:
+    async def _connect_once_locked(self) -> bool:
         if not await bluetooth_powered():
             self.state["last_error"] = "Bluetooth is off"
             return False
         try:
             if not self.address:
                 if not await self.discover():
-                    self.state["last_error"] = "device not found (scan)"
+                    self.state["last_error"] = "Device not found during BLE scan"
                     return False
-            client = BleakClient(self.address, disconnected_callback=lambda c: asyncio.create_task(self._disconnected_cb(c)))
+            client = BleakClient(
+                self.address,
+                disconnected_callback=lambda c: asyncio.create_task(self._disconnected_cb(c)),
+            )
             await asyncio.wait_for(client.connect(), timeout=15.0)
             await client.start_notify(READ_UUID, self._on_notify)
             self.client = client
@@ -233,7 +313,12 @@ class EdifierDaemon:
             log.warning("connect failed: %s", e)
             self.state["last_error"] = friendly_connect_error(e)
             self.client = None
+            self.state["connected"] = False
             return False
+
+    async def connect_once(self) -> bool:
+        async with self._conn_lock:
+            return await self._connect_once_locked()
 
     async def connection_loop(self):
         delay_idx = 0
@@ -242,51 +327,61 @@ class EdifierDaemon:
                 ok = await self.connect_once()
                 if ok:
                     delay_idx = 0
-                    # wait until disconnected
                     while self.state["connected"] and not self._stop.is_set():
                         await asyncio.sleep(1)
                 else:
                     delay = RECONNECT_DELAYS[min(delay_idx, len(RECONNECT_DELAYS) - 1)]
                     delay_idx += 1
-                    await asyncio.sleep(delay)
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
             else:
-                await asyncio.sleep(1)
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
 
     async def _disconnect_client(self):
         """Drop the BLE link, giving up after 5s. A BlueZ disconnect can hang
-        forever when the adapter is already gone; on shutdown that left the
-        process alive holding the singleton lock with its control socket
-        already removed, so no new daemon could start and the panel stayed
-        dead until reboot."""
+        forever when the adapter is already gone."""
         if not self.client:
             return
+        client = self.client
+        self.client = None
+        self.state["connected"] = False
         try:
-            await asyncio.wait_for(self.client.disconnect(), timeout=5)
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
         except Exception:
             pass
 
-    async def hard_reconnect(self):
-        log.info("hard reconnect: power-cycling adapter")
-        await self._disconnect_client()
-        self.client = None
-        self.state["connected"] = False
-        proc = await asyncio.create_subprocess_exec(
-            "bluetoothctl", "power", "off",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.wait()
-        await asyncio.sleep(2)
-        proc = await asyncio.create_subprocess_exec(
-            "bluetoothctl", "power", "on",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.wait()
-        await asyncio.sleep(2)
-        return await self.connect_once()
+    async def reconnect(self) -> bool:
+        async with self._conn_lock:
+            await self._disconnect_client()
+            return await self._connect_once_locked()
+
+    async def rescan(self) -> bool:
+        async with self._conn_lock:
+            await self._disconnect_client()
+            self.address = None
+            if not await self.discover():
+                self.state["last_error"] = "Device not found during BLE scan"
+                return False
+            return await self._connect_once_locked()
+
+    async def hard_reconnect(self) -> bool:
+        async with self._conn_lock:
+            log.info("hard reconnect: power-cycling adapter")
+            await self._disconnect_client()
+            await _run_bluetoothctl("power", "off", timeout=5.0)
+            await asyncio.sleep(2.0)
+            await _run_bluetoothctl("power", "on", timeout=5.0)
+            await asyncio.sleep(2.0)
+            return await self._connect_once_locked()
 
     # ---------- device commands ----------
 
-    async def _send(self, name, payload=b""):
+    async def _send(self, name: str, payload: bytes = b"") -> bool:
         if not self.client or not self.state["connected"]:
             return False
         pkt = build_command(CMD[name], payload)
@@ -299,83 +394,97 @@ class EdifierDaemon:
                 self.state["last_error"] = friendly_connect_error(e)
                 return False
 
+    async def _query_and_wait(self, query_name: str, timeout: float = NOTIFY_WAIT_TIMEOUT) -> bool:
+        cmd_idx = CMD[query_name]
+        ev = asyncio.Event()
+        self._notify_events[cmd_idx] = ev
+        try:
+            if not await self._send(query_name):
+                return False
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout)
+                return True
+            except asyncio.TimeoutError:
+                return False
+        finally:
+            if self._notify_events.get(cmd_idx) is ev:
+                del self._notify_events[cmd_idx]
+
+    async def _write_and_refresh(self, set_name: str, payload: bytes, query_name: str) -> None:
+        if not await self._send(set_name, payload):
+            return
+        await asyncio.sleep(0.08)
+        await self._query_and_wait(query_name)
+
     async def _query_all(self):
         for name in ("version_query", "device_volume_query", "eq_query", "custom_eq_query"):
-            await self._send(name)
-            await asyncio.sleep(0.15)
+            await self._query_and_wait(name, timeout=0.6)
+            await asyncio.sleep(0.05)
 
-    async def set_volume(self, value: int):
-        value = max(0, min(100, int(value)))
-        await self._send("device_volume_set", bytes([value]))
-        await asyncio.sleep(0.3)
-        await self._send("device_volume_query")
-        await asyncio.sleep(0.3)
+    async def set_volume(self, value):
+        vol_max = self.state.get("volume_max")
+        upper = vol_max if isinstance(vol_max, int) and vol_max > 0 else 100
+        v = _clamp(value, 0, upper, self.state.get("volume") or 0)
+        await self._write_and_refresh("device_volume_set", bytes([v]), "device_volume_query")
 
-    async def set_eq(self, mode: int):
+    async def set_eq(self, mode):
+        m = _clamp(mode, 0, 2, 0)
         # Include the last-known acoustic-tuning tail so switching sound mode
         # doesn't clear/reset it (mode + tuning share one struct on the wire).
         if self.state.get("low_cutoff_freq") is not None:
             payload = build_eq_set(
-                mode, self._eq_index, self._eq_byte0,
+                m, self._eq_index, self._eq_byte0,
                 self.state["low_cutoff_freq"], self.state["low_cutoff_slope"],
                 self.state["acoustic_space"], bool(self.state["desktop_control"]),
             )
         else:
-            payload = bytes([int(mode) & 0xFF])
-        await self._send("eq_set", payload)
-        await asyncio.sleep(0.3)
-        await self._send("eq_query")
-        await asyncio.sleep(0.3)
+            payload = bytes([m & 0xFF])
+        await self._write_and_refresh("eq_set", payload, "eq_query")
 
     async def set_acoustic_tuning(self, low_cutoff_freq=None, low_cutoff_slope=None,
                                    acoustic_space=None, desktop_control=None):
-        mode = self.state.get("eq_mode") or 0
-        freq = low_cutoff_freq if low_cutoff_freq is not None else (self.state.get("low_cutoff_freq") or 20)
+        mode = self.state.get("eq_mode")
+        mode = _clamp(mode, 0, 2, 0) if mode is not None else 0
+        freq = low_cutoff_freq if low_cutoff_freq is not None else (self.state.get("low_cutoff_freq") or LOW_CUTOFF_FREQ_MIN)
         slope = low_cutoff_slope if low_cutoff_slope is not None else (self.state.get("low_cutoff_slope") or 0)
         space = acoustic_space if acoustic_space is not None else (self.state.get("acoustic_space") or 0)
-        desktop = desktop_control if desktop_control is not None else bool(self.state.get("desktop_control"))
-        # Callers send the full snapshot so coalesced updates stay complete,
-        # which means they also send the "not read yet" sentinel (-1) for any
-        # field the device hasn't reported. build_eq_set masks with & 0xFF, so
-        # an unclamped -1 would write 255 to the speaker's DSP. Clamp here
-        # rather than in each caller: this is the only path to the hardware.
-        freq = _clamp(freq, 20, 100, 20)
+        desktop = bool(desktop_control) if desktop_control is not None else bool(self.state.get("desktop_control"))
+        # Clamp here so an unread sentinel (-1) never masks to 255 on the wire.
+        freq = _clamp(freq, LOW_CUTOFF_FREQ_MIN, LOW_CUTOFF_FREQ_MAX, LOW_CUTOFF_FREQ_MIN)
         slope = _clamp(slope, 0, 3, 0)
         space = _clamp(space, 0, 4, 0)
         payload = build_eq_set(mode, self._eq_index, self._eq_byte0, freq, slope, space, desktop)
-        await self._send("eq_set", payload)
-        await asyncio.sleep(0.3)
-        await self._send("eq_query")
-        await asyncio.sleep(0.3)
+        await self._write_and_refresh("eq_set", payload, "eq_query")
 
-    async def set_custom_eq_band(self, band_index: int, gain: int):
+    async def set_custom_eq_band(self, band_index, gain):
         bands = self.state.get("custom_eq_bands")
-        if not bands or not (0 <= band_index < len(bands)):
+        try:
+            idx = int(band_index)
+        except (TypeError, ValueError):
             return
-        freq = bands[band_index]["freq"]
-        payload = build_custom_eq_band_set(self._custom_eq_byte0, band_index, freq, gain)
-        await self._send("custom_eq_set", payload)
-        await asyncio.sleep(0.3)
-        await self._send("custom_eq_query")
-        await asyncio.sleep(0.3)
+        if not bands or not (0 <= idx < len(bands)):
+            return
+        g = _clamp(gain, CUSTOM_EQ_GAIN_MIN, CUSTOM_EQ_GAIN_MAX, bands[idx]["gain"])
+        freq = bands[idx]["freq"]
+        payload = build_custom_eq_band_set(self._custom_eq_byte0, idx, freq, g)
+        await self._write_and_refresh("custom_eq_set", payload, "custom_eq_query")
 
     async def set_custom_eq_name(self, name: str):
-        name = name[:20]  # keep it sane; device behavior past ~20 UTF-8 bytes is untested
-        payload = build_custom_eq_name_set(self._custom_eq_date_bytes, name)
-        await self._send("custom_eq_name_set", payload)
-        await asyncio.sleep(0.3)
-        await self._send("custom_eq_query")
-        await asyncio.sleep(0.3)
+        clean = sanitize_eq_name(name)
+        if not clean:
+            return
+        payload = build_custom_eq_name_set(self._custom_eq_date_bytes, clean)
+        await self._write_and_refresh("custom_eq_name_set", payload, "custom_eq_query")
 
     async def save_eq_profile(self, name: str):
-        name = name[:20].strip()
-        if not name:
+        clean = sanitize_eq_name(name)
+        if not clean:
             return
         bands = self.state.get("custom_eq_bands")
         if not bands:
             return
         profiles = load_eq_profiles()
-        profiles[name] = [b["gain"] for b in bands]
+        profiles[clean] = [b["gain"] for b in bands]
         save_eq_profiles(profiles)
         self.state["eq_profiles"] = sorted(profiles.keys())
 
@@ -391,23 +500,12 @@ class EdifierDaemon:
         gains = profiles.get(name)
         if not gains:
             return ""
-        payload = json.dumps({"n": name, "g": gains}).encode("utf-8")
-        return "MR5EQ1:" + base64.urlsafe_b64encode(payload).decode("ascii")
+        return encode_eq_share_code(name, gains)
 
     async def import_eq_profile(self, code: str):
-        code = code.strip()
-        if not code.startswith("MR5EQ1:"):
-            self.state["last_error"] = "Not a recognized EQ share code"
-            return
-        try:
-            payload = json.loads(base64.urlsafe_b64decode(code[len("MR5EQ1:"):]).decode("utf-8"))
-            name = str(payload["n"])[:20].strip()
-            gains = [max(0, min(20, int(g))) for g in payload["g"]][:9]
-        except Exception as e:
-            self.state["last_error"] = f"Invalid EQ share code: {e}"
-            return
-        if not name or len(gains) != 9:
-            self.state["last_error"] = "Invalid EQ share code"
+        name, gains, err = decode_eq_share_code(code)
+        if err or not name or not gains:
+            self.state["last_error"] = err or "Invalid EQ share code"
             return
         profiles = load_eq_profiles()
         profiles[name] = gains
@@ -425,25 +523,25 @@ class EdifierDaemon:
             if band_index >= len(bands):
                 break
             freq = bands[band_index]["freq"]
-            payload = build_custom_eq_band_set(self._custom_eq_byte0, band_index, freq, int(gain))
+            g = _clamp(gain, CUSTOM_EQ_GAIN_MIN, CUSTOM_EQ_GAIN_MAX, 10)
+            payload = build_custom_eq_band_set(self._custom_eq_byte0, band_index, freq, g)
             await self._send("custom_eq_set", payload)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.16)
         await self.set_custom_eq_name(name)
 
     # ---------- socket server ----------
 
     async def handle_client(self, reader, writer):
-        # One connection carries many commands. The plugin holds a single
-        # socket open for the session instead of spawning a python client per
-        # poll; edifier_ctl.py still works unchanged, it just sends one line
-        # and hangs up, which ends the loop below on the next empty read.
+        self._clients.add(writer)
         try:
-            while True:
+            while not self._stop.is_set():
                 line = await reader.readline()
                 if not line:
                     return
                 if await self._handle_request(line, writer):
                     return
+        except (ConnectionResetError, BrokenPipeError):
+            pass
         except Exception as e:
             log.exception("client error")
             try:
@@ -452,11 +550,24 @@ class EdifierDaemon:
             except Exception:
                 pass
         finally:
+            self._clients.discard(writer)
             writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
 
-    async def _handle_request(self, line, writer) -> bool:
+    async def _handle_request(self, line: bytes, writer) -> bool:
         """Handle one request line. Returns True if the client should close."""
-        req = json.loads(line.decode())
+        try:
+            req = json.loads(line.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("request must be a JSON object")
+        except Exception as e:
+            writer.write((json.dumps({"ok": False, "error": f"invalid request: {e}"}) + "\n").encode())
+            await writer.drain()
+            return False
+
         cmd = req.get("cmd")
         if cmd == "status":
             pass
@@ -486,21 +597,21 @@ class EdifierDaemon:
         elif cmd == "import_eq_profile":
             await self.import_eq_profile(req.get("code", ""))
         elif cmd == "reconnect":
-            await self._disconnect_client()
-            self.client = None
-            self.state["connected"] = False
-            await self.connect_once()
+            await self.reconnect()
         elif cmd == "hard_reconnect":
             await self.hard_reconnect()
         elif cmd == "rescan":
-            self.address = None
-            await self.discover()
-            await self.connect_once()
+            await self.rescan()
         elif cmd == "shutdown":
             writer.write((json.dumps({"ok": True}) + "\n").encode())
             await writer.drain()
             self._stop.set()
             return True
+        else:
+            writer.write((json.dumps({"ok": False, "error": f"unknown command: {cmd}"}) + "\n").encode())
+            await writer.drain()
+            return False
+
         resp = dict(self.state)
         resp["ok"] = True
         writer.write((json.dumps(resp) + "\n").encode())
@@ -517,33 +628,48 @@ class EdifierDaemon:
             return
         log.info("daemon listening on %s", SOCKET_PATH)
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._stop.set)
 
         conn_task = asyncio.create_task(self.connection_loop())
-        async with server:
-            stop_task = asyncio.create_task(self._stop.wait())
-            await stop_task
+        await self._stop.wait()
+        server.close()
+        for w in list(self._clients):
+            try:
+                w.close()
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
         conn_task.cancel()
+        try:
+            await conn_task
+        except asyncio.CancelledError:
+            pass
         await self._disconnect_client()
         if SOCKET_PATH.exists():
-            SOCKET_PATH.unlink()
+            try:
+                SOCKET_PATH.unlink()
+            except OSError:
+                pass
         log.info("daemon stopped")
 
 
-LOCK_FILE = CACHE_DIR / "daemon.lock"
-
-
 def acquire_singleton_lock():
-    """Refuse to start a second daemon. Holds the fd open for process lifetime;
-    the OS releases the lock automatically on exit (clean or crash)."""
-    lock_fd = open(LOCK_FILE, "w")
+    """Refuse to start a second daemon. Opens in a+ mode and acquires flock
+    before truncating so a losing contender never wipes the live daemon's PID."""
+    lock_fd = open(LOCK_FILE, "a+")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock_fd.close()
         log.info("another daemon instance already holds the lock, exiting")
         return None
+    lock_fd.seek(0)
+    lock_fd.truncate()
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
     return lock_fd
@@ -558,6 +684,8 @@ def main():
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
         pass
+    finally:
+        lock_fd.close()
 
 
 if __name__ == "__main__":
