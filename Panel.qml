@@ -619,7 +619,7 @@ Panel {
 
                   Txt {
                     text: edifier.lowCutoffFreq >= 0
-                      ? strings.t("tuning.hzValue").arg(Commons.I18n.formatNumber(edifier.lowCutoffFreq))
+                      ? strings.t("tuning.hzValue").arg(Commons.I18n.formatNumber(Math.round(lowCutoffSlider.liveValue / 5) * 5))
                       : "—"
                     color: root.dim
                     font.pixelSize: Style.font.bodySmall
@@ -628,13 +628,14 @@ Panel {
                 }
 
                 ScrollSafeSlider {
+                  id: lowCutoffSlider
                   width: parent.width
                   minimum: 20
                   maximum: 100
                   step: 5
                   value: edifier.lowCutoffFreq >= 0 ? edifier.lowCutoffFreq : 20
-                  enabled: edifier.connected
-                  onMoved: function(v) { edifier.setAcousticTuning({ freq: Math.round(v / 5) * 5 }) }
+                  enabled: edifier.connected && edifier.lowCutoffFreq >= 0
+                  onReleased: function(v) { edifier.setAcousticTuning({ freq: Math.round(v / 5) * 5 }) }
                 }
               }
 
@@ -649,7 +650,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   fontSize: Style.font.caption
                   padY: Style.space(3)
-                  enabled: edifier.connected
+                  enabled: edifier.connected && edifier.lowCutoffFreq >= 0
                   value: edifier.lowCutoffSlope >= 0 ? String(edifier.lowCutoffSlope) : ""
                   options: [
                     { value: "0", label: "-6" },
@@ -672,7 +673,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   fontSize: Style.font.caption
                   padY: Style.space(3)
-                  enabled: edifier.connected
+                  enabled: edifier.connected && edifier.lowCutoffFreq >= 0
                   value: edifier.acousticSpace >= 0 ? String(edifier.acousticSpace) : ""
                   options: [
                     { value: "0", label: "0" },
@@ -689,7 +690,7 @@ Panel {
               SettingRow {
                 label: strings.t("tuning.desktopControl")
                 hint: strings.t("tuning.desktopControlHint")
-                clickable: edifier.connected
+                clickable: edifier.connected && edifier.lowCutoffFreq >= 0
                 onActivated: edifier.setAcousticTuning({ desktop: !edifier.desktopControl })
 
                 ToggleSwitch {
@@ -697,7 +698,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   checked: edifier.desktopControl
                   interactive: false
-                  enabled: edifier.connected
+                  enabled: edifier.connected && edifier.lowCutoffFreq >= 0
                   trackHeight: Style.space(20)
                   foreground: root.foreground
                   accent: root.accent
@@ -929,7 +930,9 @@ Panel {
     property int maximum: 100
     property int step: 1
     property real value: 0
+    readonly property alias liveValue: inner.liveValue
     signal moved(real v)
+    signal released(real v)
 
     implicitHeight: inner.implicitHeight
     height: implicitHeight
@@ -945,6 +948,7 @@ Panel {
       value: wrap.value
       enabled: wrap.enabled
       onMoved: function(v) { wrap.moved(v) }
+      onReleased: function(v) { wrap.released(v) }
     }
 
     MouseArea {

@@ -139,7 +139,7 @@ def build_custom_eq_name_set(date_bytes: bytes, name: str) -> bytes:
 
 
 def parse_response(data: bytes):
-    if len(data) < 6 or data[0] != HEADER_BOX:
+    if len(data) < 6:
         return None
     command_index = data[2]
     payload = data[5:-1]

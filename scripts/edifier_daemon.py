@@ -443,12 +443,17 @@ class EdifierDaemon:
 
     async def set_acoustic_tuning(self, low_cutoff_freq=None, low_cutoff_slope=None,
                                    acoustic_space=None, desktop_control=None):
-        mode = self.state.get("eq_mode")
-        mode = _clamp(mode, 0, 2, 0) if mode is not None else 0
-        freq = low_cutoff_freq if low_cutoff_freq is not None else (self.state.get("low_cutoff_freq") or LOW_CUTOFF_FREQ_MIN)
-        slope = low_cutoff_slope if low_cutoff_slope is not None else (self.state.get("low_cutoff_slope") or 0)
-        space = acoustic_space if acoustic_space is not None else (self.state.get("acoustic_space") or 0)
-        desktop = bool(desktop_control) if desktop_control is not None else bool(self.state.get("desktop_control"))
+        # Never write acoustic tuning until we have read the speaker's real
+        # eq_mode and tuning bytes; otherwise we'd overwrite live DSP state
+        # with guessed defaults.
+        if self.state.get("eq_mode") is None or self.state.get("low_cutoff_freq") is None:
+            log.warning("ignoring set_acoustic_tuning before initial device state is loaded")
+            return
+        mode = _clamp(self.state["eq_mode"], 0, 2, 0)
+        freq = low_cutoff_freq if low_cutoff_freq is not None else self.state["low_cutoff_freq"]
+        slope = low_cutoff_slope if low_cutoff_slope is not None else self.state["low_cutoff_slope"]
+        space = acoustic_space if acoustic_space is not None else self.state["acoustic_space"]
+        desktop = bool(desktop_control) if desktop_control is not None else bool(self.state["desktop_control"])
         # Clamp here so an unread sentinel (-1) never masks to 255 on the wire.
         freq = _clamp(freq, LOW_CUTOFF_FREQ_MIN, LOW_CUTOFF_FREQ_MAX, LOW_CUTOFF_FREQ_MIN)
         slope = _clamp(slope, 0, 3, 0)

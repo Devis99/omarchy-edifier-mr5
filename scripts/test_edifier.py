@@ -50,11 +50,15 @@ def test_protocol_roundtrip_and_header_validation():
         "acoustic_space": 2,
         "desktop_control": True,
     }
-    # Bad header rejected
-    bad_hdr = bytes([0xBB]) + pkt[1:]
-    assert parse_response(bad_hdr) is None
+    # Speaker responses use 0xBB as the header byte (commands use 0xAA)
+    resp_body = bytes([0xBB]) + pkt[1:-1]
+    resp_pkt = resp_body + bytes([sum(resp_body) & 0xFF])
+    parsed_resp = parse_response(resp_pkt)
+    assert parsed_resp is not None
+    assert parsed_resp["checksum_ok"] is True
+    assert parsed_resp["command_index"] == 213
     # Bad checksum flagged
-    bad_chk = pkt[:-1] + bytes([(pkt[-1] + 1) & 0xFF])
+    bad_chk = resp_pkt[:-1] + bytes([(resp_pkt[-1] + 1) & 0xFF])
     assert parse_response(bad_chk)["checksum_ok"] is False
 
 
