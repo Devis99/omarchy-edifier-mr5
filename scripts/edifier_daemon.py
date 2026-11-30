@@ -6,8 +6,9 @@ Edifier MR5 and serves state/commands over a local Unix socket.
 A daemon (rather than reconnecting per-command) exists because reconnecting
 this speaker's BLE peripheral repeatedly in quick succession was observed to
 get flaky (BlueZ/the adapter needed a power-cycle to recover). Holding one
-long-lived connection avoids that entirely; only the explicit "hard reconnect"
-command power-cycles the adapter, and only when asked.
+long-lived connection avoids that entirely. The adapter is power-cycled
+("hard reconnect") when asked, or automatically after repeated failed connects
+(rate-limited), which is what recovers the speaker after a reboot.
 """
 import asyncio
 import base64
@@ -53,6 +54,11 @@ LOCK_FILE = CACHE_DIR / "daemon.lock"
 SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "edifier-mr5.sock"
 
 RECONNECT_DELAYS = [2, 4, 8, 15, 30]
+# After a warm reboot the Intel adapter can keep stale LE state and the speaker
+# never shows up again until the adapter is power-cycled. Do that ourselves
+# after this many failed connects in a row, at most once per cooldown.
+AUTO_HARD_RECONNECT_AFTER = 3
+AUTO_HARD_RECONNECT_COOLDOWN = 600
 MAX_SHARE_CODE_LEN = 512
 NOTIFY_WAIT_TIMEOUT = 0.45
 
@@ -322,6 +328,7 @@ class EdifierDaemon:
 
     async def connection_loop(self):
         delay_idx = 0
+        last_hard = 0.0
         while not self._stop.is_set():
             if not self.state["connected"]:
                 ok = await self.connect_once()
@@ -330,8 +337,15 @@ class EdifierDaemon:
                     while self.state["connected"] and not self._stop.is_set():
                         await asyncio.sleep(1)
                 else:
-                    delay = RECONNECT_DELAYS[min(delay_idx, len(RECONNECT_DELAYS) - 1)]
                     delay_idx += 1
+                    if (delay_idx >= AUTO_HARD_RECONNECT_AFTER
+                            and time.time() - last_hard >= AUTO_HARD_RECONNECT_COOLDOWN
+                            and await bluetooth_powered()):
+                        last_hard = time.time()
+                        if await self.hard_reconnect():
+                            delay_idx = 0
+                            continue
+                    delay = RECONNECT_DELAYS[min(delay_idx - 1, len(RECONNECT_DELAYS) - 1)]
                     try:
                         await asyncio.wait_for(self._stop.wait(), timeout=delay)
                     except asyncio.TimeoutError:
