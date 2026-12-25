@@ -8,7 +8,7 @@ this speaker's BLE peripheral repeatedly in quick succession was observed to
 get flaky (BlueZ/the adapter needed a power-cycle to recover). Holding one
 long-lived connection avoids that entirely. The adapter is power-cycled
 ("hard reconnect") when asked, or automatically after repeated failed connects
-(rate-limited), which is what recovers the speaker after a reboot.
+(once per outage), which is what recovers the speaker after a reboot.
 """
 import asyncio
 import base64
@@ -56,7 +56,8 @@ SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "edifier-mr5.soc
 RECONNECT_DELAYS = [2, 4, 8, 15, 30]
 # After a warm reboot the Intel adapter can keep stale LE state and the speaker
 # never shows up again until the adapter is power-cycled. Do that ourselves
-# after this many failed connects in a row, at most once per cooldown.
+# after this many failed connects in a row: once per outage, at most once per
+# cooldown, and never while another Bluetooth device is connected.
 AUTO_HARD_RECONNECT_AFTER = 3
 AUTO_HARD_RECONNECT_COOLDOWN = 600
 MAX_SHARE_CODE_LEN = 512
@@ -154,6 +155,12 @@ async def bluetooth_powered() -> bool:
     return "Powered: no" not in out
 
 
+async def no_device_connected() -> bool:
+    """True only when bluetoothctl positively reports nothing connected."""
+    ok, out = await _run_bluetoothctl("devices", "Connected")
+    return ok and "Device " not in out
+
+
 def friendly_connect_error(e: Exception) -> str:
     lowered = str(e).lower()
     if "notready" in lowered or "not ready" in lowered or "no default controller" in lowered:
@@ -230,6 +237,8 @@ class EdifierDaemon:
         # Serializes all connect/disconnect/scan/hard-reconnect work so the
         # background connection_loop can never race with a user-triggered action.
         self._conn_lock = asyncio.Lock()
+        self._auto_reset_armed = True  # one automatic power-cycle per outage
+        self._last_failure = ""  # last logged connect failure, to log only changes
         self._notify_events: dict[int, asyncio.Event] = {}
         self._clients: set[asyncio.StreamWriter] = set()
 
@@ -310,13 +319,18 @@ class EdifierDaemon:
             await client.start_notify(READ_UUID, self._on_notify)
             self.client = client
             self.state["connected"] = True
+            self._auto_reset_armed = True
+            self._last_failure = ""
             self.state["address"] = self.address
             self.state["last_error"] = ""
             log.info("connected to %s", self.address)
             await self._query_all()
             return True
         except Exception as e:
-            log.warning("connect failed: %s", e)
+            failure = str(e) or type(e).__name__  # timeouts have no text
+            if failure != self._last_failure:
+                log.warning("connect failed: %s", failure)
+                self._last_failure = failure
             self.state["last_error"] = friendly_connect_error(e)
             self.client = None
             self.state["connected"] = False
@@ -338,9 +352,11 @@ class EdifierDaemon:
                         await asyncio.sleep(1)
                 else:
                     delay_idx += 1
-                    if (delay_idx >= AUTO_HARD_RECONNECT_AFTER
+                    if (self._auto_reset_armed and delay_idx >= AUTO_HARD_RECONNECT_AFTER
                             and time.time() - last_hard >= AUTO_HARD_RECONNECT_COOLDOWN
-                            and await bluetooth_powered()):
+                            and await bluetooth_powered()
+                            and await no_device_connected()):
+                        self._auto_reset_armed = False
                         last_hard = time.time()
                         if await self.hard_reconnect():
                             delay_idx = 0
